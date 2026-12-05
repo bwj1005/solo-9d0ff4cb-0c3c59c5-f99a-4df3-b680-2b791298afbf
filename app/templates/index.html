@@ -27,6 +27,9 @@
   .state-scanning, .state-reclaiming { background:#ddf4ff; color: var(--accent); }
   .state-paused { background:#fff8c5; color: var(--warn); }
   .state-error { background:#ffebe9; color: var(--err); }
+  .state-checking, .state-truncating { background:#fff8c5; color: var(--warn); }
+  .state-success { background:#dafbe1; color: var(--ok); }
+  .state-rejected { background:#ffebe9; color: var(--err); }
   .msg { color: #57606a; font-size: 13px; margin-top: 6px; }
   .blocks { font-family: ui-monospace, monospace; font-size: 12px; max-height: 120px; overflow:auto; background:#f6f8fa; border:1px solid var(--bd); border-radius:6px; padding:8px; margin-top:8px; }
   table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
@@ -75,6 +78,25 @@
     <table><thead><tr><th>释放失败块号</th><th>错误</th></tr></thead><tbody id="fail-body"></tbody></table>
     <div class="msg">标记失败块后镜像仍可正常读写,可再次扫描整理。</div>
   </div>
+</div>
+
+<div class="card">
+  <strong>在线缩容(原地截断 RAW 镜像)</strong>
+  <div class="row">
+    <label>保留块数(4 KiB/块) <input type="number" id="keep-blocks" min="0" value="200"></label>
+    <label><input type="checkbox" id="allow-tail"> 放行检查期间的尾部写入(默认忙拒绝)</label>
+    <button class="primary" id="btn-shrink">检查尾部并缩容</button>
+  </div>
+  <div class="msg">仅当待裁尾部<b>全部为全零块</b>才截断缩短镜像;发现非零块会报块号并拒绝,镜像仍按原容量读写。
+    检查期间保留区照常读写;尾部写入默认提示忙,勾选放行后写入结果纳入截断判断。缩容与零块整理同一时间只运行一项。</div>
+  <div class="grid" style="margin-top:10px">
+    <div class="metric"><div class="k">缩容状态</div><div class="v"><span id="sk-state" class="pill state-idle">idle</span></div></div>
+    <div class="metric"><div class="k">保留 / 裁掉块数</div><div class="v"><span id="sk-keep">-</span> / <span id="sk-removed">-</span></div></div>
+    <div class="metric"><div class="k">长度变化(字节)</div><div class="v"><span id="sk-size">-</span></div></div>
+    <div class="metric"><div class="k">放行尾部写入块 / 忙拒绝次数</div><div class="v"><span id="sk-tw">-</span> / <span id="sk-busy">-</span></div></div>
+  </div>
+  <div class="msg" id="sk-msg"></div>
+  <div class="blocks" id="sk-nonzero" hidden></div>
 </div>
 
 <div class="card">
@@ -155,6 +177,26 @@ async function refresh() {
       $("fail-body").innerHTML = s.failed.map(f =>
         `<tr><td class="fail">${f.block}</td><td>${f.error}</td></tr>`).join("");
     } else fw.hidden = true;
+
+    // ---- 缩容面板 ----
+    const sk = s.shrink || {};
+    const skEl = $("sk-state");
+    skEl.textContent = sk.state || "idle";
+    skEl.className = `pill state-${sk.state || "idle"}`;
+    $("sk-keep").textContent = (sk.state && sk.state !== "idle") ? sk.keep_blocks : "-";
+    $("sk-removed").textContent = (sk.removed_blocks || 0);
+    $("sk-size").textContent = (sk.state === "success")
+      ? `${fmt(sk.size_before)} → ${fmt(sk.size_after)}` : "-";
+    $("sk-tw").textContent = sk.tail_write_count ?? 0;
+    $("sk-busy").textContent = sk.busy_rejected ?? 0;
+    $("sk-msg").textContent = sk.message || "";
+    const nz = $("sk-nonzero");
+    if (sk.nonzero_tail_blocks && sk.nonzero_tail_blocks.length) {
+      nz.hidden = false;
+      nz.textContent = "非零尾部块号(缩容被拒绝): " + sk.nonzero_tail_blocks.join(", ");
+    } else nz.hidden = true;
+    // 任一后台任务运行时禁用缩容按钮
+    $("btn-shrink").disabled = running || ["checking","truncating"].includes(sk.state);
   } catch (e) { /* 轮询失败不打扰 */ }
 }
 setInterval(refresh, 1000);
@@ -202,12 +244,29 @@ $("btn-write").onclick = async () => {
   try { body = hexToBytes($("blk-data").value.trim()); }
   catch(e){ toast(e.message,"err"); return; }
   try {
-    const r = await api(`/api/blocks/${$("blk").value}?policy=${$("policy").value}`,
+    const tail = $("allow-tail").checked ? "&allow_tail_write=1" : "";
+    const r = await api(`/api/blocks/${$("blk").value}?policy=${$("policy").value}${tail}`,
       {method:"PUT", body});
     if (r.skipped) { $("write-result").textContent = `块 ${r.block} 正在整理,本次写入已跳过(已登记跳过块)`; toast("写入已跳过","info"); }
     else { $("write-result").textContent = `块 ${r.block} 写入成功,回读一致=${r.readback_ok}`; toast("写入成功且回读一致","ok"); }
     refresh();
   } catch(e){ toast(e.message,"err"); }
+};
+
+$("btn-shrink").onclick = async () => {
+  const keep = $("keep-blocks").value;
+  const tail = $("allow-tail").checked ? "&allow_tail_write=1" : "";
+  try {
+    const r = await api(`/api/shrink/start?keep_blocks=${encodeURIComponent(keep)}${tail}`,
+      {method:"POST"});
+    toast(r.message, "ok");
+    $("write-result").textContent = r.message;
+    refresh();
+  } catch(e){
+    toast(e.message, "err");
+    $("write-result").textContent = e.message;
+    refresh();
+  }
 };
 </script>
 </body>

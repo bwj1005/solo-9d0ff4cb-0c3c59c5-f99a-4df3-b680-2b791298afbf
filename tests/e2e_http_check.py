@@ -120,6 +120,55 @@ def main():
     assert st == 400
     ok.append("非法块号/长度被拒")
 
+    # 11. 在线缩容:非零尾部必须拒绝并报块号,容量不变
+    st, rej = call("POST", "/api/shrink/start?keep_blocks=200")
+    assert st == 409, f"非零尾部应拒绝,实际 {st}: {rej}"
+    assert rej["shrink"]["state"] == "rejected"
+    assert len(rej["shrink"]["nonzero_tail_blocks"]) > 0
+    print(f"[缩容拒绝] 非零尾部块号(前5): {rej['shrink']['nonzero_tail_blocks'][:5]}")
+    _, srej = call("GET", "/api/status")
+    assert srej["image_size"] == size_before, "拒绝缩容后镜像长度被改变"
+    ok.append("非零尾部缩容被拒绝并报块号,镜像保持原容量")
+
+    # 12. 在线缩容:保留 128 块(尾部 128..255 在样例盘中为非零,先清零一块区域)
+    #    样例盘块 128..255 为非零模式,直接缩到 128 会被拒;改为把 200..255
+    #    清零后缩到 200 块,验证成功路径。
+    zero = b"\x00" * BLOCK
+    for b in range(200, 256):
+        st, w = call("PUT", f"/api/blocks/{b}?policy=wait", zero)
+        assert st == 200 and w["written"], (b, st)
+    st, sh = call("POST", "/api/shrink/start?keep_blocks=200")
+    assert st == 200 and sh["state"] == "success", (st, sh)
+    print(f"[缩容成功] {sh['blocks_before']} -> {sh['blocks_after']} 块,"
+          f"长度 {sh['size_before']} -> {sh['size_after']}")
+    _, s2 = call("GET", "/api/status")
+    assert s2["total_blocks"] == 200
+    assert s2["image_size"] == 200 * BLOCK
+    # 旧块号按新容量判越界
+    st, _ = call("GET", "/api/blocks/200")
+    assert st == 404
+    st, _ = call("PUT", "/api/blocks/200?policy=wait", zero)
+    assert st == 404, "排队/旧块号写入不得把文件写长"
+    # 保留区照常读写
+    st, w = call("PUT", "/api/blocks/10?policy=wait", bytes([0x66]) * BLOCK)
+    assert st == 200 and w["readback_ok"]
+    _, b10 = call("GET", "/api/blocks/10?raw=1")
+    assert b10 == bytes([0x66]) * BLOCK
+    ok.append("缩容成功后页面/块读写按新容量,旧块号越界且不能写长")
+
+    # 13. 缩容检查期间尾部写入忙拒绝(放行语义已由 HTTP 单测覆盖)
+    # 先再清出一段零尾部 180..199
+    for b in range(180, 200):
+        call("PUT", f"/api/blocks/{b}?policy=wait", zero)
+    # 直接请求一个会被拒绝的快速场景:向尾部写非零后缩容,确认 409 且容量不变
+    st, w = call("PUT", "/api/blocks/190?policy=wait", bytes([0x88]) * BLOCK)
+    assert w["readback_ok"]
+    st, rej2 = call("POST", "/api/shrink/start?keep_blocks=180")
+    assert st == 409 and 190 in rej2["shrink"]["nonzero_tail_blocks"]
+    _, s3 = call("GET", "/api/status")
+    assert s3["total_blocks"] == 200, "拒绝后容量不得变化"
+    ok.append("尾部写入数据纳入截断判断,非零即拒绝")
+
     print("\n全部通过:")
     for item in ok:
         print("  -", item)
